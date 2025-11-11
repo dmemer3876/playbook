@@ -1,0 +1,91 @@
+---
+- name: Provision a VM on Proxmox (via qm)
+  hosts: "{{ target | default('hypervisor') }}"
+  gather_facts: false
+  become: true
+
+  vars:
+    qm_bin: /usr/sbin/qm
+
+  tasks:
+    - name: Ensure jq exists
+      ansible.builtin.apt:
+        name: jq
+        state: present
+        update_cache: true
+
+    - name: Resolve template VMID by name (only when template is provided)
+      ansible.builtin.shell: |
+        pvesh get /cluster/resources --type vm --output-format json \
+        | jq -r '.[] | select(.template==1 and .name=="{{ template | default("") }}") | .vmid' \
+        | head -n1
+      args:
+        executable: /bin/bash
+      register: tmpl
+      changed_when: false
+      when: (template | default("")) | length > 0
+
+    - name: Derived values
+      ansible.builtin.set_fact:
+        template_id: "{{ (template_id | default(0) | int) | ternary((template_id | int), (tmpl.stdout | default('0') | trim | int)) }}"
+        vm_name:     "{{ (vm_name | default('vm-' ~ vmid)) | string }}"
+        _vcpus:      "{{ (cores    | default(2))    | int }}"
+        _ram:        "{{ (memory   | default(2048)) | int }}"
+        _disk:       "{{ (disk_gb  | default(10))   | int }}"
+        _ipconfig:   "{{ ipconfig0 | default('ip=dhcp') }}"
+
+    - name: Validate template_id present (from var or lookup)
+      ansible.builtin.assert:
+        that:
+          - template_id | int > 0
+        fail_msg: "Provide either template (name) or template_id (number)."
+
+    - name: Ensure VMID is free (fail if already exists)
+      ansible.builtin.command: "{{ qm_bin }} status {{ vmid }}"
+      register: vmstatus
+      changed_when: false
+      failed_when: vmstatus.rc == 0
+
+    - name: Clone from template
+      ansible.builtin.command: "{{ qm_bin }} clone {{ template_id }} {{ vmid }} --name {{ vm_name }} --full 1"
+
+    - name: CPU/RAM/NET
+      ansible.builtin.command: >
+        {{ qm_bin }} set {{ vmid }}
+        --cores {{ _vcpus }}
+        --sockets {{ (sockets|default(1))|int }}
+        --cpu {{ cpu_type|default('host') }}
+        --memory {{ _ram }}
+        --scsihw {{ scsihw|default('virtio-scsi-pci') }}
+        --net0 {{ net_model|default('virtio') }},bridge={{ bridge }}{% if vlan is defined %},tag={{ vlan }}{% endif %}
+
+    - name: Check if cloud-init already attached
+      ansible.builtin.shell: "qm config {{ vmid }} | grep -q '^ide2: .*cloudinit'"
+      register: ci_state
+      changed_when: false
+      failed_when: false
+
+    - name: Attach cloud-init (if missing)
+      ansible.builtin.command: "qm set {{ vmid }} --ide2 {{ ci_storage | default('local') }}:cloudinit,media=cdrom"
+      when: ci_state.rc != 0
+
+    - name: ipconfig0
+      ansible.builtin.command: "{{ qm_bin }} set {{ vmid }} --ipconfig0 {{ _ipconfig }}"
+
+    - name: Resize disk
+      ansible.builtin.command: "{{ qm_bin }} resize {{ vmid }} scsi0 +{{ _disk }}G"
+
+    - name: Enable onboot + start
+      ansible.builtin.shell: |
+        set -e
+        {{ qm_bin }} set {{ vmid }} --onboot 1
+        {{ qm_bin }} start {{ vmid }}
+      args:
+        executable: /bin/bash
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "Provisioned {{ vm_name }} (VMID {{ vmid }})"
+          - "Spec: vCPU={{ _vcpus }} RAM={{ _ram }}MB Disk+{{ _disk }}G"
+          - "Net: bridge={{ bridge }}{% if vlan is defined %} tag={{ vlan }}{% endif %} ipconfig={{ _ipconfig }} storage={{ target_storage|default('local') }}"

@@ -1,0 +1,6 @@
+---
+- name: Sanity ping of Proxmox
+  hosts: "{{ target | default('hypervisor') }}"
+  gather_facts: false
+  tasks:
+    - ansible.builtin.ping:
